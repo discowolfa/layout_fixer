@@ -1,11 +1,22 @@
 # -*- mode: python ; coding: utf-8 -*-
 
+from PyInstaller.utils.hooks import collect_data_files
+
+wordfreq_datas = collect_data_files(
+    'wordfreq',
+    includes=[
+        'data/small_en.msgpack.gz',
+        'data/small_ru.msgpack.gz',
+        'data/large_en.msgpack.gz',
+        'data/large_ru.msgpack.gz',
+    ],
+)
 
 a = Analysis(
     ['layout_fixer.py'],
     pathex=[],
     binaries=[],
-    datas=[],
+    datas=wordfreq_datas,
     hiddenimports=[],
     hookspath=[],
     hooksconfig={},
@@ -29,7 +40,7 @@ exe = EXE(
     upx=True,
     upx_exclude=[],
     runtime_tmpdir=None,
-    console=True,
+    console=False,
     disable_windowed_traceback=False,
     argv_emulation=False,
     target_arch=None,

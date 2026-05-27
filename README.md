@@ -1,57 +1,76 @@
 # Layout Fixer
 
-Windows keyboard layout fixer inspired by Punto Switcher.
+Portable Windows keyboard layout fixer inspired by Punto Switcher.
 
-The tool watches typed words, detects text entered with the wrong EN/RU keyboard layout, rewrites the last word, plays a short sound, and asks Windows to switch the active layout.
+Layout Fixer watches typed words, detects text entered with the wrong EN/RU keyboard layout, rewrites the last word, plays a short sound, and asks Windows to switch the active layout.
 
-## Features
+## What It Does
 
 - Fixes EN keys typed as Russian text, for example `ghbdtn` -> `привет`.
 - Fixes RU keys typed as English text, for example `руддщ` -> `hello`.
-- Keeps the current expected language after a correction and avoids repeatedly changing normal words.
-- Uses Windows API to resolve typed characters from scan codes and the active window layout.
-- Preserves delimiters such as spaces and punctuation after rewriting.
+- Preserves the delimiter after a word, such as a space, comma, period, or Enter.
+- Shows the current active layout in the Windows tray as `EN`, `RU`, `ES`, or `??`.
+- Plays a short sound when it fixes a word and switches layout.
+- Can be closed from the tray menu with `Exit`.
 - Skips URLs, paths, commands, filenames, digits, and other technical-looking text.
 
-## Run From Source
+## How To Use
+
+Download or copy the single file:
 
 ```powershell
-cd D:\.projects_disk_D\.auto_hotkey
-python .\layout_fixer.py
+dist\layout_fixer.exe
 ```
 
-Exit with `Esc`.
+Run it. No installation and no Python are required on the target computer.
 
-If the `keyboard` package cannot hook keys, run PowerShell as Administrator.
+After launch, the program appears in the Windows tray. The tray icon shows the active keyboard layout:
 
-## Build EXE
+- `EN` - English layout.
+- `RU` - Russian layout.
+- `ES` - Spanish layout.
+- `??` - another or unknown layout.
 
-Console build with debug logs:
+Type normally. When a wrong-layout word is detected after a delimiter, the program deletes the wrong word, pastes the corrected word, switches the active layout, and plays a short sound.
 
-```powershell
-python -m PyInstaller --clean --onefile --name layout_fixer .\layout_fixer.py
-```
+To stop the program, right-click the tray icon and choose `Exit`. You can also press `Esc`.
 
-Silent build without a console window:
+If the program does not catch keys in some applications, run `layout_fixer.exe` as Administrator. Some Windows applications only allow global keyboard hooks from elevated processes.
 
-```powershell
-python -m PyInstaller --clean --onefile --noconsole --name layout_fixer_silent .\layout_fixer.py
-```
+## Build From Source
 
-The built executables are in `dist/`:
-
-- `dist/layout_fixer.exe` - console version with logs.
-- `dist/layout_fixer_silent.exe` - no console window.
-
-To stop the silent version if needed:
-
-```powershell
-Stop-Process -Name layout_fixer_silent
-```
-
-## Install Dependencies
+Install dependencies:
 
 ```powershell
 python -m pip install -r requirements.txt
 ```
 
+Build the portable executable:
+
+```powershell
+python -m PyInstaller --clean .\layout_fixer.spec
+```
+
+The output file is:
+
+```powershell
+dist\layout_fixer.exe
+```
+
+## Run From Source
+
+```powershell
+python .\layout_fixer.py
+```
+
+Exit with `Esc` or from the tray menu.
+
+## Troubleshooting
+
+Runtime errors are written to:
+
+```powershell
+%TEMP%\layout_fixer_error.log
+```
+
+The executable includes the EN/RU word frequency data required for offline detection. Internet access is not required.

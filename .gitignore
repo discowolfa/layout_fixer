@@ -8,3 +8,4 @@ build/
 venv/
 env/
 
+publish_with_token.ps1

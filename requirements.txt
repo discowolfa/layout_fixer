@@ -1,5 +1,6 @@
 keyboard
+Pillow
+pystray
 pyperclip
 wordfreq
 pyinstaller
-

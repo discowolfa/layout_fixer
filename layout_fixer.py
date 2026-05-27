@@ -1,12 +1,21 @@
 import ctypes
+import math
+import os
 import re
 import string
+import sys
+import threading
 import time
+import traceback
+import wave
 import winsound
 from dataclasses import dataclass
+from ctypes import wintypes
 
 import keyboard
 import pyperclip
+import pystray
+from PIL import Image, ImageDraw, ImageFont
 from wordfreq import zipf_frequency
 
 
@@ -129,6 +138,19 @@ LAYOUT_IDS = {
     "RU": "00000419",  # Russian
 }
 
+PRIMARY_LAYOUT_NAMES = {
+    0x09: "EN",
+    0x19: "RU",
+    0x0A: "ES",
+}
+
+TRAY_COLORS = {
+    "EN": ((32, 91, 214), (255, 255, 255)),
+    "RU": ((211, 47, 47), (255, 255, 255)),
+    "ES": ((245, 184, 0), (28, 28, 28)),
+    "??": ((85, 85, 85), (255, 255, 255)),
+}
+
 MAPVK_VSC_TO_VK_EX = 3
 
 WORD_RE = re.compile(r"^[A-Za-zА-Яа-яЁё'`.,;\[\]/-]+$")
@@ -208,9 +230,11 @@ class Config:
     keep_score: float = 2.8
     gibberish_score: float = 2.0
     max_word_len: int = 48
-    debug: bool = True
+    debug: bool = False
     switch_system_layout: bool = True
     beep_on_fix: bool = True
+    use_wav_sound: bool = True
+    show_tray_icon: bool = True
     restore_clipboard: bool = True
 
 
@@ -219,11 +243,60 @@ buffer = ""
 is_fixing = False
 expected_layout: str | None = None
 user32 = ctypes.WinDLL("user32", use_last_error=True)
+error_log_file = os.path.join(os.environ.get("TEMP", "."), "layout_fixer_error.log")
+
+HKL = wintypes.HANDLE
+KLF_ACTIVATE = 0x00000001
+WM_INPUTLANGCHANGEREQUEST = 0x0050
+
+user32.GetForegroundWindow.restype = wintypes.HWND
+user32.GetWindowThreadProcessId.argtypes = (wintypes.HWND, ctypes.POINTER(wintypes.DWORD))
+user32.GetWindowThreadProcessId.restype = wintypes.DWORD
+user32.GetKeyboardLayout.argtypes = (wintypes.DWORD,)
+user32.GetKeyboardLayout.restype = HKL
+user32.LoadKeyboardLayoutW.argtypes = (wintypes.LPCWSTR, wintypes.UINT)
+user32.LoadKeyboardLayoutW.restype = HKL
+user32.ActivateKeyboardLayout.argtypes = (HKL, wintypes.UINT)
+user32.ActivateKeyboardLayout.restype = HKL
+user32.PostMessageW.argtypes = (wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM)
+user32.PostMessageW.restype = wintypes.BOOL
+user32.MapVirtualKeyExW.argtypes = (wintypes.UINT, wintypes.UINT, HKL)
+user32.MapVirtualKeyExW.restype = wintypes.UINT
+user32.GetKeyboardState.argtypes = (ctypes.POINTER(ctypes.c_ubyte),)
+user32.GetKeyboardState.restype = wintypes.BOOL
+user32.ToUnicodeEx.argtypes = (
+    wintypes.UINT,
+    wintypes.UINT,
+    ctypes.POINTER(ctypes.c_ubyte),
+    wintypes.LPWSTR,
+    ctypes.c_int,
+    wintypes.UINT,
+    HKL,
+)
+user32.ToUnicodeEx.restype = ctypes.c_int
+sound_files: dict[str, str] = {}
+stop_event = threading.Event()
+tray_icon: pystray.Icon | None = None
+
+
+def safe_print(message: str) -> None:
+    if sys.stdout is None:
+        return
+
+    print(message, flush=True)
 
 
 def log(message: str) -> None:
     if config.debug:
-        print(message, flush=True)
+        safe_print(message)
+
+
+def log_error(message: str) -> None:
+    try:
+        with open(error_log_file, "a", encoding="utf-8") as file:
+            file.write(message.rstrip() + "\n")
+    except OSError:
+        pass
 
 
 def convert_layout(text: str, table: dict[str, str]) -> str:
@@ -329,7 +402,11 @@ def word_score(word: str, lang: str) -> float:
     if lang == "en" and lowered in SHORT_EN_WORDS:
         return 6.0
 
-    return zipf_frequency(lowered, lang)
+    try:
+        return zipf_frequency(lowered, lang)
+    except Exception:
+        log_error("[WORD_SCORE]\n" + traceback.format_exc())
+        return 0.0
 
 
 def detect_best_variant(original: str) -> FixDecision:
@@ -422,12 +499,59 @@ def detect_best_variant(original: str) -> FixDecision:
     return FixDecision(original, None, "original looks better")
 
 
-def beep() -> None:
+def create_tone_file(target_layout: str) -> str:
+    cached = sound_files.get(target_layout)
+    if cached and os.path.exists(cached):
+        return cached
+
+    path = os.path.join(os.environ.get("TEMP", "."), f"layout_fixer_{target_layout.lower()}.wav")
+    sample_rate = 44100
+    amplitude = 12000
+    tones = (660, 880) if target_layout == "EN" else (880, 660)
+
+    with wave.open(path, "wb") as file:
+        file.setnchannels(1)
+        file.setsampwidth(2)
+        file.setframerate(sample_rate)
+
+        for tone in tones:
+            frames = []
+            for index in range(int(sample_rate * 0.09)):
+                value = int(amplitude * math.sin(2 * math.pi * tone * index / sample_rate))
+                frames.append(value.to_bytes(2, byteorder="little", signed=True))
+            file.writeframes(b"".join(frames))
+
+            silence = b"\x00\x00" * int(sample_rate * 0.035)
+            file.writeframes(silence)
+
+    sound_files[target_layout] = path
+    return path
+
+
+def play_wav_sound(target_layout: str) -> bool:
+    if not config.use_wav_sound:
+        return False
+
+    try:
+        path = create_tone_file(target_layout)
+        winsound.PlaySound(path, winsound.SND_FILENAME | winsound.SND_ASYNC)
+        return True
+    except Exception:
+        log_error("[SOUND]\n" + traceback.format_exc())
+        return False
+
+
+def beep(target_layout: str | None = None) -> None:
     if not config.beep_on_fix:
         return
 
+    if target_layout and play_wav_sound(target_layout):
+        return
+
+    frequency = 760 if target_layout == "RU" else 980
+
     try:
-        winsound.Beep(880, 65)
+        winsound.Beep(frequency, 100)
         return
     except RuntimeError as exc:
         log(f"[SOUND] Beep failed: {exc}")
@@ -451,15 +575,16 @@ def switch_layout(target_layout: str) -> None:
         return
 
     try:
-        hkl = user32.LoadKeyboardLayoutW(layout_id, 1)
+        hkl = user32.LoadKeyboardLayoutW(layout_id, KLF_ACTIVATE)
         hwnd = user32.GetForegroundWindow()
 
         if not hwnd or not hkl:
             log(f"[LAYOUT] Cannot switch to {target_layout}: hwnd={hwnd}, hkl={hkl}")
             return
 
+        user32.ActivateKeyboardLayout(hkl, 0)
         # WM_INPUTLANGCHANGEREQUEST asks the active window to use the target HKL.
-        user32.PostMessageW(hwnd, 0x0050, 0, hkl)
+        user32.PostMessageW(hwnd, WM_INPUTLANGCHANGEREQUEST, 0, hkl)
         log(f"[LAYOUT] switched request -> {target_layout}")
     except Exception as exc:
         log(f"[LAYOUT] switch failed: {exc}")
@@ -520,9 +645,9 @@ def fix_word(delimiter: str) -> None:
     is_fixing = True
 
     try:
-        beep()
         rewrite_word(original, decision.fixed, delimiter)
         switch_layout(decision.target_layout)
+        beep(decision.target_layout)
         expected_layout = decision.target_layout
     finally:
         time.sleep(0.06)
@@ -536,16 +661,91 @@ def is_shift_pressed() -> bool:
 def active_keyboard_layout() -> int:
     hwnd = user32.GetForegroundWindow()
     thread_id = user32.GetWindowThreadProcessId(hwnd, None) if hwnd else 0
-    return user32.GetKeyboardLayout(thread_id)
+    return user32.GetKeyboardLayout(thread_id) or 0
 
 
 def active_layout_name() -> str:
     lang_id = active_keyboard_layout() & 0xFFFF
-    if lang_id == 0x0409:
-        return "EN"
-    if lang_id == 0x0419:
-        return "RU"
+    primary_lang_id = lang_id & 0x03FF
+    if primary_lang_id in PRIMARY_LAYOUT_NAMES:
+        return PRIMARY_LAYOUT_NAMES[primary_lang_id]
     return f"0x{lang_id:04X}"
+
+
+def tray_label(layout_name: str) -> str:
+    return layout_name if layout_name in TRAY_COLORS else "??"
+
+
+def create_tray_image(layout_name: str) -> Image.Image:
+    label = tray_label(layout_name)
+    background, foreground = TRAY_COLORS[label]
+    image = Image.new("RGB", (64, 64), background)
+    draw = ImageDraw.Draw(image)
+
+    try:
+        font = ImageFont.truetype("arialbd.ttf", 25 if len(label) == 2 else 18)
+    except OSError:
+        font = ImageFont.load_default()
+
+    bbox = draw.textbbox((0, 0), label, font=font)
+    text_width = bbox[2] - bbox[0]
+    text_height = bbox[3] - bbox[1]
+    draw.text(
+        ((64 - text_width) / 2, (64 - text_height) / 2 - 1),
+        label,
+        fill=foreground,
+        font=font,
+    )
+    return image
+
+
+def stop_app(icon=None, item=None) -> None:
+    stop_event.set()
+
+    try:
+        keyboard.unhook_all()
+    except Exception:
+        log_error("[KEYBOARD_UNHOOK]\n" + traceback.format_exc())
+
+    if icon is not None:
+        icon.stop()
+
+
+def create_tray_menu() -> pystray.Menu:
+    return pystray.Menu(
+        pystray.MenuItem(lambda item: f"Layout: {active_layout_name()}", None, enabled=False),
+        pystray.MenuItem("Exit", stop_app),
+    )
+
+
+def update_tray_icon(icon: pystray.Icon) -> None:
+    last_layout = None
+
+    while not stop_event.is_set():
+        layout_name = active_layout_name()
+        if layout_name != last_layout:
+            icon.icon = create_tray_image(layout_name)
+            icon.title = f"Layout Fixer: {layout_name}"
+            icon.menu = create_tray_menu()
+            icon.update_menu()
+            last_layout = layout_name
+        stop_event.wait(0.5)
+
+
+def run_tray_icon() -> None:
+    global tray_icon
+
+    initial_layout = active_layout_name()
+    tray_icon = pystray.Icon(
+        "layout_fixer",
+        create_tray_image(initial_layout),
+        f"Layout Fixer: {initial_layout}",
+        create_tray_menu(),
+    )
+
+    updater = threading.Thread(target=update_tray_icon, args=(tray_icon,), daemon=True)
+    updater.start()
+    tray_icon.run()
 
 
 def event_to_char_windows(event) -> str | None:
@@ -565,7 +765,7 @@ def event_to_char_windows(event) -> str | None:
         return None
 
     keyboard_state = (ctypes.c_ubyte * 256)()
-    if not user32.GetKeyboardState(ctypes.byref(keyboard_state)):
+    if not user32.GetKeyboardState(keyboard_state):
         return None
 
     buffer_size = 8
@@ -573,7 +773,7 @@ def event_to_char_windows(event) -> str | None:
     result = user32.ToUnicodeEx(
         vk,
         scan_code,
-        ctypes.byref(keyboard_state),
+        keyboard_state,
         unicode_buffer,
         buffer_size,
         0,
@@ -612,7 +812,7 @@ def event_to_char(event) -> str | None:
     return event_to_char_fallback(event.name)
 
 
-def on_key(event) -> None:
+def handle_key(event) -> None:
     global buffer
 
     if is_fixing or event.event_type != "down":
@@ -670,27 +870,59 @@ def on_key(event) -> None:
     log(f"[BUFFER] {buffer}")
 
 
+def on_key(event) -> None:
+    try:
+        handle_key(event)
+    except Exception:
+        log_error("[ON_KEY]\n" + traceback.format_exc())
+
+
 def print_startup_banner() -> None:
-    print("===================================")
-    print("Layout Fixer started")
-    print(f"Active Windows layout: {active_layout_name()}")
-    print("Examples:")
-    print("  ghbdtn  -> привет")
-    print("  rfr     -> как")
-    print("  ltkf    -> дела")
-    print("  еуые    -> test")
-    print("  руддщ   -> hello")
-    print("ESC = exit")
-    print("===================================")
+    safe_print("===================================")
+    safe_print("Layout Fixer started")
+    safe_print(f"Active Windows layout: {active_layout_name()}")
+    safe_print(f"Error log: {error_log_file}")
+    safe_print("Examples:")
+    safe_print("  ghbdtn  -> привет")
+    safe_print("  rfr     -> как")
+    safe_print("  ltkf    -> дела")
+    safe_print("  еуые    -> test")
+    safe_print("  руддщ   -> hello")
+    safe_print("ESC = exit")
+    safe_print("===================================")
+
+
+def run_selftest() -> None:
+    global expected_layout
+
+    config.debug = False
+    examples = ("ghbdtn", "rfr", "ltkf", "руддщ", "еуые")
+    for example in examples:
+        expected_layout = None
+        decision = detect_best_variant(example)
+        safe_print(f"{example} -> {decision.fixed} [{decision.target_layout}] {decision.reason}")
 
 
 def main() -> None:
+    if os.environ.get("LAYOUT_FIXER_SELFTEST") == "1":
+        run_selftest()
+        return
+
     try:
         keyboard.hook(on_key)
+        keyboard.add_hotkey("esc", stop_app)
         print_startup_banner()
-        keyboard.wait("esc")
+
+        if config.show_tray_icon:
+            run_tray_icon()
+        else:
+            stop_event.wait()
     except KeyboardInterrupt:
         pass
+    except Exception:
+        log_error("[MAIN]\n" + traceback.format_exc())
+    finally:
+        stop_app(tray_icon)
 
 
 if __name__ == "__main__":
