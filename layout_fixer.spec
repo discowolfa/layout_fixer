@@ -6,8 +6,10 @@ wordfreq_datas = collect_data_files(
     'wordfreq',
     includes=[
         'data/small_en.msgpack.gz',
+        'data/small_es.msgpack.gz',
         'data/small_ru.msgpack.gz',
         'data/large_en.msgpack.gz',
+        'data/large_es.msgpack.gz',
         'data/large_ru.msgpack.gz',
     ],
 )
@@ -46,4 +48,6 @@ exe = EXE(
     target_arch=None,
     codesign_identity=None,
     entitlements_file=None,
+    icon='assets/layout_fixer.ico',
+    version='version_info.txt',
 )
